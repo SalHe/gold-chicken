@@ -14,13 +14,14 @@ import {
 
 /* 快速深拷贝：只复制对局所需字段。搜索里会克隆成千上万个节点，
    JSON 序列化的开销太大；棋子对象也没有多余字段需要保留。 */
-export function cloneG(g){
+export function cloneG(g, hideUnknown){
   const board = new Array(N);
   let i, p, q;
   for (i = 0; i < N; i++){
     p = g.board[i];
     if (!p){ board[i] = null; continue; }
-    q = { uid: p.uid, t: p.t, c: p.c, rv: p.rv, under: null };
+    q = { uid: p.uid, t: hideUnknown && !p.rv ? null : p.t,
+          c: hideUnknown && !p.rv ? null : p.c, rv: p.rv, under: null };
     if (p.under) q.under = { uid: p.under.uid, t: p.under.t, c: p.under.c, rv: p.under.rv };
     board[i] = q;
   }
@@ -791,17 +792,16 @@ export function evalPos(g, col, weights){
 /* 双方各有一套 1..12 的棋子。已翻开的 (颜色, 种类) 是公开信息，
    已阵亡的 (颜色, 种类) 也不可能再出现在暗格里；剩下的才是暗子
    可能的身份，每个暗格在这个集合上均匀分布。
-   测试摆局不满足整套棋子时返回 null。 */
-function hiddenPool(g){
+   unseenPool 保留所有候选身份；hiddenPool 只接受与暗格数一致的完整池。 */
+function unseenPool(g){
   const seen = { r: {}, b: {} };
-  let hidden = 0, i, p;
+  let i, p;
   for (i = 0; i < N; i++){
     p = g.board[i];
     if (!p) continue;
-    if (p.rv) seen[p.c][p.t] = true; else hidden++;
+    if (p.rv) seen[p.c][p.t] = true;
     if (p.under) seen[p.under.c][p.under.t] = true;   /* 压住的子也是明子 */
   }
-  if (!hidden) return [];
   const pool = [];
   ["r", "b"].forEach(function(c){
     const caps = (g.caps && g.caps[c]) || [];
@@ -810,7 +810,77 @@ function hiddenPool(g){
       pool.push({ c: c, t: t });
     }
   });
+  return pool;
+}
+function hiddenPool(g){
+  let hidden = 0;
+  for (let cell = 0; cell < N; cell++){
+    if (g.board[cell] && !g.board[cell].rv) hidden++;
+  }
+  if (!hidden) return [];
+  const pool = unseenPool(g);
   return pool.length === hidden ? pool : null;
+}
+
+function combinations(total, selected){
+  if (selected < 0 || selected > total) return 0;
+  let result = 1;
+  for (let index = 1; index <= selected; index++){
+    result *= (total - index + 1) / index;
+  }
+  return result;
+}
+
+function publicOutcomes(g, action){
+  const groups = [[], []];
+  for (let cell = 0; cell < N; cell++){
+    const piece = g.board[cell];
+    if (!piece || piece.rv) continue;
+    const row = xy(cell).y;
+    const destroyed = action && action.kind === "dive" && row >= 3 && row <= 5;
+    groups[destroyed ? 1 : 0].push(cell);
+  }
+  const hidden = groups[0].length + groups[1].length;
+  if (!hidden) return [{ game: cloneG(g), probability: 1 }];
+  let pool = unseenPool(g);
+  if (pool.length < hidden){
+    pool = [];
+    for (const color of ["r", "b"]){
+      for (let type = 1; type <= 12; type++) pool.push({ c: color, t: type });
+    }
+  }
+  const reds = pool.filter(piece => piece.c === "r");
+  const blacks = pool.filter(piece => piece.c === "b");
+  const outcomes = [];
+  const surviving = groups[0].length, destroyed = groups[1].length;
+  const survivorWays = combinations(pool.length, surviving);
+  const destroyedWays = combinations(pool.length - surviving, destroyed);
+  for (let survivingReds = Math.max(0, surviving - blacks.length);
+    survivingReds <= Math.min(surviving, reds.length); survivingReds++){
+    const survivingBlacks = surviving - survivingReds;
+    const survivorProbability = combinations(reds.length, survivingReds) *
+      combinations(blacks.length, survivingBlacks) / survivorWays;
+    const remainingReds = reds.length - survivingReds;
+    const remainingBlacks = blacks.length - survivingBlacks;
+    for (let destroyedReds = Math.max(0, destroyed - remainingBlacks);
+      destroyedReds <= Math.min(destroyed, remainingReds); destroyedReds++){
+      const probability = survivorProbability * combinations(remainingReds, destroyedReds) *
+        combinations(remainingBlacks, destroyed - destroyedReds) / destroyedWays;
+      const game = cloneG(g);
+      const redCounts = [survivingReds, destroyedReds];
+      let redIndex = 0, blackIndex = 0;
+      for (let group = 0; group < groups.length; group++){
+        for (let index = 0; index < groups[group].length; index++){
+          const identity = index < redCounts[group] ? reds[redIndex++] : blacks[blackIndex++];
+          const piece = game.board[groups[group][index]];
+          piece.c = identity.c;
+          piece.t = identity.t;
+        }
+      }
+      outcomes.push({ game: game, probability: probability });
+    }
+  }
+  return outcomes;
 }
 /* 翻棋的期望值：对暗格可能出现的每种身份各估一次，按等概率平均。
    注意：这里只使用「可能的身份」，绝不读取该格真实的暗子。 */
@@ -821,10 +891,12 @@ function expectedFlip(g, pi, cell, pool, weights){
     const g2 = cloneG(g);
     const c = g2.board[cell];
     c.c = pool[i].c; c.t = pool[i].t; c.rv = true;
-    const t = terminalScore(g2, pi);
-    if (t !== null){ sum += t; continue; }
-    const q = oppBestCapture(g2, 1 - pi, col, weights);
-    sum += (q !== null) ? q : evalPos(g2, col, weights);
+    for (const outcome of publicOutcomes(g2, null)){
+      const t = terminalScore(outcome.game, pi);
+      const q = t === null ? oppBestCapture(outcome.game, 1 - pi, col, weights) : null;
+      const score = t !== null ? t : (q !== null ? q : evalPos(outcome.game, col, weights));
+      sum += outcome.probability * score;
+    }
   }
   return sum / pool.length;
 }
@@ -896,12 +968,16 @@ function oppBestCapture(g, oppPi, col, weights){
 }
 /* 我方走完一手后的估分：先让对手兑现最赚的一手吃子，再静态估值。 */
 function onePlyScore(g, pi, act, col, weights){
-  const g2 = cloneG(g);
-  applyAction(g2, act);
-  const t = terminalScore(g2, pi);
-  if (t !== null) return t;
-  const q = oppBestCapture(g2, 1 - pi, col, weights);
-  return q !== null ? q : evalPos(g2, col, weights);
+  let sum = 0;
+  for (const outcome of publicOutcomes(g, act)){
+    const g2 = outcome.game;
+    applyAction(g2, act);
+    const t = terminalScore(g2, pi);
+    const q = t === null ? oppBestCapture(g2, 1 - pi, col, weights) : null;
+    const score = t !== null ? t : (q !== null ? q : evalPos(g2, col, weights));
+    sum += outcome.probability * score;
+  }
+  return sum;
 }
 /* 着法排序：吃子、压子优先，让 alpha-beta 尽早剪枝 */
 function orderActions(g, acts){
@@ -1135,6 +1211,7 @@ function pickOpeningFallback(acts){
      deterministic true 时不做随机取样，稳定返回最优着 */
 export function aiPick(g, pi, opts){
   if (!g || !g.pcolor) return null;
+  g = cloneG(g, true);
   opts = opts || {};
   const weights = Object.assign({}, DEFAULT_WEIGHTS, opts.weights || {});
   const col = g.pcolor[pi];
@@ -1166,9 +1243,12 @@ export function aiPick(g, pi, opts){
   for (i = 0; i < acts.length; i++){
     act = acts[i];
     if (act.kind === "flip") continue;
-    const wg = cloneG(g);
-    applyAction(wg, act);
-    if (terminalScore(wg, pi) === WIN) instant.push(act);
+    let certainWin = true;
+    for (const outcome of publicOutcomes(g, act)){
+      applyAction(outcome.game, act);
+      if (terminalScore(outcome.game, pi) !== WIN){ certainWin = false; break; }
+    }
+    if (certainWin) instant.push(act);
   }
   if (instant.length) return instant[Math.random() * instant.length | 0];
 
@@ -1215,7 +1295,7 @@ export function aiPick(g, pi, opts){
     for (i = 0; i < scored.length; i++){
       act = scored[i].a;
       if (act.kind === "flip") continue;
-      const hg = cloneG(g);
+      const hg = publicOutcomes(g, act)[0].game;
       applyAction(hg, act);
       hg.turn = 1 - hg.turn;
       const key = positionKey(hg);

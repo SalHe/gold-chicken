@@ -420,6 +420,70 @@ describe("单龙残局", () => {
 });
 
 describe("暗棋公平性", () => {
+  function blastPosition(swapped, completeInventory){
+    const inside = xy2i(2, 5), outside = xy2i(4, 7);
+    const game = mk(
+      [[xy2i(1, 4), 10], [xy2i(4, 4), RAT], [xy2i(2, 3), LEOPARD],
+       [xy2i(1, 1), 2], [swapped ? inside : outside, 8, false]],
+      [[swapped ? outside : inside, 9, false]]
+    );
+    if (completeInventory){
+      game.caps.r = [1, 3, 4, 5, 7, 9, 12];
+      game.caps.b = [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12];
+    }
+    return game;
+  }
+
+  it.each([false, true])("引爆不能根据爆区暗棋的真实颜色选着（完整阵亡记录：%s）", completeInventory => {
+    const first = blastPosition(false, completeInventory);
+    const second = blastPosition(true, completeInventory);
+    const originalRandom = Math.random;
+    Math.random = () => 0.42;
+    try {
+      expect(ai.aiPick(first, 0, { deterministic: true }))
+        .toEqual(ai.aiPick(second, 0, { deterministic: true }));
+    } finally {
+      Math.random = originalRandom;
+    }
+  });
+
+  it("引爆预演和翻棋估值不读取暗棋身份，也不修改原局面", () => {
+    const game = blastPosition(false, true);
+    const before = JSON.stringify(game);
+    for (const piece of game.board){
+      if (!piece || piece.rv) continue;
+      for (const field of ["c", "t"]){
+        Object.defineProperty(piece, field, {
+          configurable: true,
+          get(){ throw new Error("读取了暗棋身份"); }
+        });
+      }
+    }
+    expect(() => ai.aiPick(game, 0, {
+      deterministic: true, history: [rules.positionKey(game)]
+    })).not.toThrow();
+    const original = JSON.parse(before);
+    for (let cell = 0; cell < N; cell++){
+      const piece = game.board[cell];
+      if (!piece || piece.rv) continue;
+      for (const field of ["c", "t"]){
+        Object.defineProperty(piece, field, {
+          configurable: true, enumerable: true, writable: true, value: original.board[cell][field]
+        });
+      }
+    }
+    expect(JSON.stringify(game)).toBe(before);
+  });
+
+  it("爆区内暗棋全部阵亡时，仍能识别公开信息保证的一手胜利", () => {
+    const game = blastPosition(false, true);
+    game.board[xy2i(3, 5)] = game.board[xy2i(4, 7)];
+    game.board[xy2i(4, 7)] = null;
+    expect(ai.aiPick(game, 0, { deterministic: true })).toMatchObject({
+      from: xy2i(2, 3), kind: "dive"
+    });
+  });
+
   it("有子阵亡后仍按期望值给翻棋计价，不会为躲负分而乱翻", () => {
     /* Demo dmvcndjxxeuixx 终局：红方只有明金鸡、明象和六枚暗子，
        黑方多子，且红金鸡正被黑麒麟盯着。唯一的好手是金鸡飞吃黑龙，
