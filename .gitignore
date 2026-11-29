@@ -5,3 +5,5 @@ node_modules/
 
 # 棋子原图（2048² PNG，约 40MB）；构建使用 src/art/ 里压缩后的 WebP
 /assets/
+
+/work/

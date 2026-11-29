@@ -35,7 +35,7 @@ export default [
     languageOptions: {
       ecmaVersion: 2022,
       sourceType: "module",
-      globals: { ...globals.browser, ...globals.es2021 }
+      globals: { ...globals.browser, ...globals.es2021, __AI_WORKER_SOURCE__: "readonly" }
     },
     rules
   },
@@ -50,7 +50,7 @@ export default [
     rules
   },
   {
-    files: ["build.mjs", "vitest.config.js", "eslint.config.js"],
+    files: ["build.mjs", "vitest.config.js", "eslint.config.js", "tools/**/*.mjs"],
     languageOptions: {
       ecmaVersion: 2022,
       sourceType: "module",

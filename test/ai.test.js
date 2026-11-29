@@ -95,6 +95,29 @@ describe("判负判和规则的估值", () => {
     expect(g2.chase).toBe(null);
   });
 
+  it.each([0, 37])("翻棋能清除长捉风险，预演与实战一致（无吃子手数：%s）", noCap => {
+    const hiddenCell = xy2i(2, 7);
+    const game = mk(
+      [[xy2i(1, 1), 2], [xy2i(4, 7), 10], [hiddenCell, DRAGON, false]],
+      [[xy2i(1, 3), 5], [xy2i(4, 5), 9]],
+      {
+        noCap: noCap,
+        caps: { r: [3, 4, 5, 6, 7, 8, 9, 11, 12], b: [1, 2, 3, 4, 6, 7, 8, 10, 11, 12] },
+        chase: { by: "r", chaserUid: 1, targetUid: 4, rounds: 10, pending: false }
+      }
+    );
+    const before = JSON.stringify(game);
+    const action = ai.aiPick(game, 0, { deterministic: true });
+    expect(action).toEqual({ kind: "flip", i: hiddenCell });
+    expect(JSON.stringify(game)).toBe(before);
+
+    state.setGame(structuredClone(game));
+    state.commit(action);
+    expect(state.getGame().chase).toBe(null);
+    expect(state.getGame().noCap).toBe(noCap);
+    expect(state.getGame().turn).toBe(1);
+  });
+
   it("弱堵岸方在判和临近时估值下降，另一方上升", () => {
     const reds = [[xy2i(1, 4), 9], [xy2i(4, 4), 7], [xy2i(1, 1), 8]];
     const blacks = [[xy2i(4, 7), 4], [xy2i(4, 6), 5]];
@@ -210,11 +233,11 @@ describe("龙、金鸡与河界", () => {
 });
 
 describe("残局技术", () => {
-  it("己方堵岸时，龙渡河到敌方半场施压更有价值", () => {
-    /* 两岸都是黑子 → 黑方堵岸，河只冻敌方子，龙可自由横渡 */
+  it("己方堵岸时，龙接近实际可吃的目标更有价值", () => {
     const banks = [[xy2i(1, 4), 3], [xy2i(4, 4), LEOPARD]];
-    const own = mk([], [...banks, [xy2i(2, 6), DRAGON]]);
-    const crossed = mk([], [...banks, [xy2i(2, 2), DRAGON]]);
+    const target = [[xy2i(2, 1), 10]];
+    const own = mk(target, [...banks, [xy2i(2, 6), DRAGON]]);
+    const crossed = mk(target, [...banks, [xy2i(2, 2), DRAGON]]);
     expect(ai.evalPos(crossed, "b")).toBeGreaterThan(ai.evalPos(own, "b") + 5);
   });
 

@@ -577,7 +577,7 @@ describe("对局 soak", () => {
         const acts = rules.allActions(G, G.turn);
         if (!acts.length) break;
         if (G.firstFlip && G.pcolor[G.turn]){
-          const d = ai.aiPick(G, G.turn);
+          const d = ai.aiPick(G, G.turn, { depth: 1 });
           if (!d) { stalls++; break; }
           if (d.kind === "flip") state.doFlip(d.i, G.turn);
           else state.doMove(d, G.turn);

@@ -6,6 +6,7 @@
    4. 理解堵岸：冰封敌子、双岸免疫、豹的引爆威胁。
 */
 import { N, W, H, DRAGON, ELEPHANT, LEOPARD, ROOSTER, VAL } from "./constants.js";
+import { createRandom } from "./random.js";
 import {
   xy, id, movesFor, allActions, applyMove, counts, canEat, blockadeColor,
   deadPosition, isRiver, isBank, touchesRiver, crossesRiver, positionKey,
@@ -184,13 +185,54 @@ function materialLead(g, col){
   }
   return mine - op;
 }
-/* 是否已进入敌方半场：红方的敌场在河下（y≥5），黑方在河上（y≤3）。 */
-function enemyHalf(col, i){ const y = xy(i).y; return col === "r" ? y >= 5 : y <= 3; }
 /* 两格是否在河界同一侧；河/岸（y=4）上的子两侧都够得着，视为同侧。 */
 function sameBankSide(a, b){
   const ya = xy(a).y, yb = xy(b).y;
   if (ya === 4 || yb === 4) return true;
   return (ya <= 3) === (yb <= 3);
+}
+
+const MOVEMENT_DISTANCES = new Map();
+function movementDistance(g, from, to){
+  const piece = g.board[from], blockade = blockadeColor(g);
+  const restricted = blockade !== null && blockade !== piece.c;
+  const ownBlockade = blockade === piece.c;
+  const type = [DRAGON, ELEPHANT, ROOSTER].includes(piece.t) ? piece.t : 2;
+  const key = [type, restricted, ownBlockade].join(":");
+  let distances = MOVEMENT_DISTANCES.get(key);
+  if (!distances){
+    const edges = [];
+    for (let cell = 0; cell < N; cell++){
+      const board = new Array(N).fill(null);
+      board[cell] = { t: type, c: "r", rv: true };
+      edges[cell] = movesFor({ board: board }, cell).filter(function(action){
+        if (action.kind === "thirst") return false;
+        if (!restricted) return true;
+        if (isRiver(cell) || isBank(action.to)) return false;
+        return type !== ROOSTER || !crossesRiver(xy(cell).y, xy(action.to).y);
+      }).map(action => action.to);
+      if (ownBlockade && type === ELEPHANT && isBank(cell)){
+        for (const river of RIVER_CELLS){
+          if (!edges[cell].includes(river)) edges[cell].push(river);
+        }
+      }
+    }
+    distances = [];
+    for (let origin = 0; origin < N; origin++){
+      const row = new Array(N).fill(Infinity), queue = [origin];
+      row[origin] = 0;
+      for (let index = 0; index < queue.length; index++){
+        for (const next of edges[queue[index]]){
+          if (row[next] !== Infinity) continue;
+          row[next] = row[queue[index]] + 1;
+          queue.push(next);
+        }
+      }
+      distances.push(row);
+    }
+    MOVEMENT_DISTANCES.set(key, distances);
+  }
+  return distances[from][to];
 }
 /* 某一方是否有一手能走到 target。只算普通走子（吃子/渴死/引爆
    都不构成占领）。exceptCell 上的子若走到 target 会空出自己的岸，
@@ -210,8 +252,7 @@ function canStepTo(list, mvs, target, exceptCell){
 /* 龙不能踏上「岸」（会渴死），所以单龙对单子时子力价值说明不了胜负：
    守方可以借岸固守，甚至反过来把龙压在河里（龙方无子可动直接判负）。
    这里对「一龙 + 一枚非龙/非金鸡棋子」做可达性博弈预计算，得到
-   龙胜 / 守和 / 守胜。只采用「无论谁先走结论都一样」的局面——搜索
-   中的 g.turn 不随节点推进，估值拿不到真正的行棋方。 */
+   龙胜 / 守和 / 守胜，并保存双方行棋时的胜负和兑现距离。 */
 const SOLO_TABLES = {};
 function soloTable(type){
   if (SOLO_TABLES[type]) return SOLO_TABLES[type];
@@ -304,8 +345,55 @@ function soloTable(type){
     const none = !DW0[p] && !DW1[p] && !FW0[p] && !FW1[p];
     st[p] = (dw && !fw) ? 1 : ((fw && !dw) ? -1 : (none ? 0 : 2));
   }
-  SOLO_TABLES[type] = st;
-  return st;
+  const distance = [
+    new Uint16Array(P).fill(65535), new Uint16Array(P).fill(65535),
+    new Uint16Array(P).fill(65535), new Uint16Array(P).fill(65535)
+  ];
+  changed = true;
+  while (changed){
+    changed = false;
+    for (d = 0; d < N; d++){
+      if (isBank(d)) continue;
+      for (o = 0; o < N; o++){
+        if (o === d) continue;
+        p = d * N + o;
+        const candidates = [65535, 65535, 65535, 65535];
+        if (DW0[p]){
+          candidates[0] = dWin[p] ? 1 : 65535;
+          for (const next of dNext[p]){
+            candidates[0] = Math.min(candidates[0], 1 + distance[1][next * N + o]);
+          }
+        }
+        if (DW1[p]){
+          candidates[1] = 1;
+          for (const next of oNext[p]){
+            candidates[1] = Math.max(candidates[1], 1 + distance[0][d * N + next]);
+          }
+        }
+        if (FW0[p]){
+          candidates[2] = 1;
+          for (const next of dNext[p]){
+            candidates[2] = Math.max(candidates[2], 1 + distance[3][next * N + o]);
+          }
+        }
+        if (FW1[p]){
+          candidates[3] = oWin[p] ? 1 : 65535;
+          for (const next of oNext[p]){
+            candidates[3] = Math.min(candidates[3], 1 + distance[2][d * N + next]);
+          }
+        }
+        for (let side = 0; side < distance.length; side++){
+          if (candidates[side] < distance[side][p]){
+            distance[side][p] = candidates[side];
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+  const table = { summary: st, dragon: [DW0, DW1], defender: [FW0, FW1], distance: distance };
+  SOLO_TABLES[type] = table;
+  return table;
 }
 /* 纯双子残局（一龙 + 一枚非龙/非金鸡棋子）直接查表；其它局面返回 null。 */
 function soloDragonScore(g, col){
@@ -325,10 +413,21 @@ function soloDragonScore(g, col){
   else if (b.t === DRAGON && a.t !== DRAGON){ dc = cells[1]; oc = cells[0]; ot = a.t; dragonColor = b.c; }
   else return null;
   if (ot === ROOSTER || a.c === b.c || isBank(dc)) return null;
-  const st = soloTable(ot)[dc * N + oc];
-  if (st === 2) return null;                   /* 取决于谁先走，交回常规估值 */
-  if (st === 0) return 0;
-  return (st > 0) === (dragonColor === col) ? WIN : -WIN;
+  const table = soloTable(ot), position = dc * N + oc;
+  const side = g.pcolor[g.turn] === dragonColor ? 0 : 1;
+  const dragonWins = table.dragon[side][position];
+  const defenderWins = table.defender[side][position];
+  if (!dragonWins && !defenderWins) return 0;
+  const distance = table.distance[(dragonWins ? 0 : 2) + side][position];
+  const remaining = 60 - (g.noCap || 0);
+  if (distance >= remaining){
+    const active = side === 0 ? dc : oc, target = side === 0 ? oc : dc;
+    const immediateCapture = distance === 1 && remaining >= 1 &&
+      movesFor(g, active).some(action => action.kind === "capture" && action.to === target);
+    if (!immediateCapture) return 0;
+  }
+  return (dragonWins ? dragonColor === col : dragonColor !== col)
+    ? WIN - distance : -WIN + distance;
 }
 
 /* 长捉倒计时：同一追子对同一目标完成一次「威胁 → 目标逃走」记一回合，
@@ -543,8 +642,7 @@ export function evalPos(g, col, weights){
       for (let hj = 0; hj < theirs.length; hj++){
         const hq = g.board[theirs[hj]];
         if (!canEat(mp, hq) || hq.t < mp.t) continue;
-        const hd = Math.abs(xy(mine[i]).x - xy(theirs[hj]).x) +
-                 Math.abs(xy(mine[i]).y - xy(theirs[hj]).y);
+        const hd = movementDistance(g, mine[i], theirs[hj]);
         if (hd < nd) nd = hd;
       }
       if (nd === 1) prox += 14;
@@ -648,14 +746,18 @@ export function evalPos(g, col, weights){
     }
   }
 
-  /* 己方堵岸时，河是自己的口岸：龙、象可以安全横渡到对岸，
-     从敌方半场发起进攻。已经跨过河界的龙/象，比赖在河里或
-     缩在自家半场更主动。 */
+  /* 己方堵岸时，按龙、象与实际可吃目标的可达距离奖励进攻，
+     翻棋没有按颜色固定的出生半场，不能把上下方向当成进展。 */
   if (ctx.bl === col){
     for (i = 0; i < mine.length; i++){
       p = g.board[mine[i]];
       if (p.t !== DRAGON && p.t !== ELEPHANT) continue;
-      if (enemyHalf(col, mine[i])) s += 5 + 0.05 * VAL[p.t];
+      let nearest = Infinity;
+      for (const target of theirs){
+        if (!canEat(p, g.board[target])) continue;
+        nearest = Math.min(nearest, movementDistance(g, mine[i], target));
+      }
+      if (nearest <= 3) s += (4 - nearest) * (2 + 0.02 * VAL[p.t]);
     }
   }
 
@@ -890,7 +992,8 @@ function expectedFlip(g, pi, cell, pool, weights){
   for (i = 0; i < pool.length; i++){
     const g2 = cloneG(g);
     const c = g2.board[cell];
-    c.c = pool[i].c; c.t = pool[i].t; c.rv = true;
+    c.c = pool[i].c; c.t = pool[i].t;
+    applyAction(g2, { kind: "flip", i: cell });
     for (const outcome of publicOutcomes(g2, null)){
       const t = terminalScore(outcome.game, pi);
       const q = t === null ? oppBestCapture(outcome.game, 1 - pi, col, weights) : null;
@@ -902,8 +1005,8 @@ function expectedFlip(g, pi, cell, pool, weights){
 }
 
 /* ---------- 残局搜索 ---------- */
-/* 暗棋身份不可读，翻棋只能按期望值计价，因此搜索只在全盘翻开后进行。
-   搜索按节点预算截断，不依赖真实时间，测试与对局都可复现。 */
+/* 全明局面用 alpha-beta，暗棋局面用公开身份池的机会分支与候选裁剪。
+   搜索按总节点预算截断，不依赖真实时间，测试与对局都可复现。 */
 const SEARCH_INF = 1e9;
 const NODE_BUDGET = 6000;
 const SEARCH_MAX_PIECES = 12;   /* 全明中残局启用搜索；更多棋子时仍用期望估值 */
@@ -916,12 +1019,26 @@ function hasHidden(g){
 }
 function pieceCount(g){
   let n = 0;
-  for (let i = 0; i < N; i++) if (g.board[i]) n++;
+  for (let i = 0; i < N; i++){
+    if (g.board[i]) n += g.board[i].under ? 2 : 1;
+  }
   return n;
 }
 /* 在克隆局面上走一步，并同步无吃子计数与长捉计数（与 state.doMove 的语义一致） */
 function applyAction(g, a){
-  const moved = a.kind === "flip" ? null : g.board[a.from];
+  if (a.kind === "flip"){
+    const piece = g.board[a.i];
+    piece.rv = true;
+    g.chase = null;
+    if (!g.firstFlip){
+      g.firstFlip = true;
+      g.pcolor[0] = piece.c;
+      g.pcolor[1] = otherColor(piece.c);
+    }
+    g.turn = 1 - g.turn;
+    return false;
+  }
+  const moved = g.board[a.from];
   const ev = applyMove(g, a);
   let ate = false;
   /* 与 state.doFlip / doMove 保持一致：翻棋会重置长捉，走子才更新计数 */
@@ -932,6 +1049,7 @@ function applyAction(g, a){
     if (t === "eat" || t === "trade" || t === "thirst" || t === "boom"){ ate = true; break; }
   }
   g.noCap = ate ? 0 : (g.noCap || 0) + 1;
+  g.turn = 1 - g.turn;
   return ate;
 }
 /* ---------- 一步兑现：只按公开信息预演对手的吃子 ---------- */
@@ -980,7 +1098,7 @@ function onePlyScore(g, pi, act, col, weights){
   return sum;
 }
 /* 着法排序：吃子、压子优先，让 alpha-beta 尽早剪枝 */
-function orderActions(g, acts){
+function orderActions(g, acts, nodes){
   const arr = [];
   let i, a, d, p, pr;
   for (i = 0; i < acts.length; i++){
@@ -991,7 +1109,13 @@ function orderActions(g, acts){
       if (a.kind === "dive") pr = 1;
       else if (a.kind === "thirst") pr = p ? -VAL[p.t] : 0;
       else if (a.kind === "press") pr = d ? 0.5 * VAL[d.t] : 0;
-      else if (d && d.rv && p) pr = VAL[d.t];
+      else if (d && d.rv && p){
+        pr = VAL[d.t] - (d.c === p.c ? 2 * VAL[d.t] : 0);
+        if (d.t === p.t) pr -= VAL[p.t];
+      }
+      if (a.kind === "move" && nodes){
+        pr += Math.min(20, (nodes.history.get(a.from + ":" + a.to) || 0) / 20);
+      }
     }
     arr.push({ a: a, pr: pr, i: i });
   }
@@ -1020,9 +1144,10 @@ function terminalSearchScore(g, pi, col, weights){
   if (score === 0) return drawScore(g, col, weights);
   return g.pcolor[previous] === col ? score : -score;
 }
-/* 叶节点战术延伸：仅继续搜索会立即改变子力或终局的公开着法。
-   stand-pat 只是静态估值；深度和共用节点预算限制延伸范围。 */
+/* 叶节点延伸：小残局或没有普通移动时强制走子，避免把停着不动当作合法选择。
+   其它局面保留战术延伸；深度和共用节点预算限制延伸范围。 */
 function quiescence(g, pi, col, alpha, beta, qdepth, nodes, counted){
+  if (!counted && nodes.n >= nodes.max){ nodes.aborted = true; return evalPos(g, col, nodes.weights); }
   if (!counted) nodes.n++;
   if (nodes.aborted) return evalPos(g, col, nodes.weights);
   if (!counted){
@@ -1034,20 +1159,22 @@ function quiescence(g, pi, col, alpha, beta, qdepth, nodes, counted){
   if (nodes.n >= nodes.max){ nodes.aborted = true; return stand; }
 
   const color = g.pcolor[pi], maxing = color === col;
-  if (maxing){
+  const legal = allActions(g, pi);
+  const mandatory = pieceCount(g) <= 4 || !legal.some(action => action.kind === "move");
+  if (!mandatory && maxing){
     if (stand >= beta) return stand;
     if (stand > alpha) alpha = stand;
-  } else {
+  } else if (!mandatory){
     if (stand <= alpha) return stand;
     if (stand < beta) beta = stand;
   }
-  const acts = allActions(g, pi).filter(a =>
+  const acts = mandatory ? legal : legal.filter(a =>
     a.kind === "capture" || a.kind === "self" || a.kind === "press" ||
     a.kind === "thirst" || a.kind === "dive"
   );
   if (!acts.length) return stand;
-  const ordered = orderActions(g, acts);
-  let best = stand;
+  const ordered = orderActions(g, acts, nodes);
+  let best = mandatory ? (maxing ? -SEARCH_INF : SEARCH_INF) : stand;
   for (let i = 0; i < ordered.length; i++){
     if (nodes.aborted) break;
     const g2 = cloneG(g);
@@ -1071,6 +1198,7 @@ function drawScore(g, col, weights){ return 1e-3 * evalPos(g, col, weights); }
 
 /* 极小化极大：返回值始终从 col（AI 一方）的视角计分。 */
 function searchNode(g, pi, depth, col, alpha, beta, nodes){
+  if (nodes.n >= nodes.max){ nodes.aborted = true; return evalPos(g, col, nodes.weights); }
   nodes.n++;
   if (nodes.aborted) return evalPos(g, col, nodes.weights);
   const color = g.pcolor[pi];
@@ -1090,6 +1218,7 @@ function searchNode(g, pi, depth, col, alpha, beta, nodes){
   const cached = nodes.tt.get(key);
   let preferred = null;
   if (cached){
+    nodes.hits++;
     preferred = cached.move;
     if (cached.depth >= depth){
       if (cached.flag === "exact") return cached.score;
@@ -1102,7 +1231,7 @@ function searchNode(g, pi, depth, col, alpha, beta, nodes){
   if (!acts.length) return color === col ? -WIN : WIN;   /* 困毙 */
   const maxing = color === col;
   let best = maxing ? -SEARCH_INF : SEARCH_INF, bestMove = null;
-  const ordered = orderActions(g, acts);
+  const ordered = orderActions(g, acts, nodes);
   if (preferred){
     const preferredAt = ordered.findIndex(a => sameAction(a, preferred));
     if (preferredAt > 0) ordered.unshift(ordered.splice(preferredAt, 1)[0]);
@@ -1120,7 +1249,15 @@ function searchNode(g, pi, depth, col, alpha, beta, nodes){
       if (v < best){ best = v; bestMove = ordered[i]; }
       if (best < beta) beta = best;
     }
-    if (beta <= alpha) break;
+    if (beta <= alpha){
+      nodes.cutoffs++;
+      const action = ordered[i];
+      if (action.kind === "move"){
+        const historyKey = action.from + ":" + action.to;
+        nodes.history.set(historyKey, (nodes.history.get(historyKey) || 0) + depth * depth);
+      }
+      break;
+    }
   }
   if (!nodes.aborted){
     const flag = best <= alphaOrig ? "upper" : (best >= betaOrig ? "lower" : "exact");
@@ -1129,18 +1266,21 @@ function searchNode(g, pi, depth, col, alpha, beta, nodes){
   }
   return best;
 }
-/* 根节点逐层加深；某一层超出节点预算就沿用上一层的完整结果。
+/* 根节点逐层加深，全部迭代共用节点预算；超出就沿用上一层的完整结果。
    根节点每一手都开全窗口：共享 alpha 虽然省节点，却会把「不如当前
    最优」的着法截断成与最优相同的分数，平局随机时就会选中差着。 */
-function rootSearch(g, pi, maxDepth, budget, weights){
+function rootSearch(g, pi, maxDepth, budget, weights, stats){
   const col = g.pcolor[pi];
   let acts = allActions(g, pi);
   let best = null;
   const tt = new Map();
   const pieces = pieceCount(g);
   const qDepth = pieces <= 8 ? QUIESCENCE_ENDGAME_DEPTH : QUIESCENCE_MIDGAME_DEPTH;
+  const nodes = {
+    n: 0, max: budget, aborted: false, tt: tt, qDepth: qDepth, weights: weights,
+    history: new Map(), hits: 0, cutoffs: 0
+  };
   for (let d = 1; d <= maxDepth; d++){
-    const nodes = { n: 0, max: budget, aborted: false, tt: tt, qDepth: qDepth, weights: weights };
     const cur = [];
     let complete = true, i, a, g2, sc;
     for (i = 0; i < acts.length; i++){
@@ -1155,6 +1295,7 @@ function rootSearch(g, pi, maxDepth, budget, weights){
     }
     if (!complete) break;
     best = cur;
+    stats.depth = d;
     if (nodes.n >= budget) break;
     /* 下一层按本层分数排序：最有希望的着法先搜，剪枝更早生效 */
     const sorted = cur.slice().sort(function(x, y){ return y.sc - x.sc; });
@@ -1162,6 +1303,108 @@ function rootSearch(g, pi, maxDepth, budget, weights){
     for (i = 0; i < sorted.length; i++) next.push(sorted[i].a);
     acts = next;
   }
+  stats.nodes = nodes.n;
+  stats.aborted = nodes.aborted;
+  stats.ttHits = nodes.hits;
+  stats.cutoffs = nodes.cutoffs;
+  return best;
+}
+
+function beliefOutcomes(g, action, col, nodes){
+  let variants;
+  if (action.kind === "flip"){
+    const pool = hiddenPool(g);
+    if (!pool || !pool.length) return null;
+    const samples = pool.length <= 6 ? pool.length : Math.min(pool.length, nodes.samples);
+    variants = [];
+    for (let index = 0; index < samples; index++){
+      const identity = pool[Math.floor((index + 0.5) * pool.length / samples)];
+      const game = cloneG(g);
+      game.board[action.i].c = identity.c;
+      game.board[action.i].t = identity.t;
+      applyAction(game, action);
+      for (const outcome of publicOutcomes(game, null)){
+        outcome.probability /= samples;
+        outcome.applied = true;
+        variants.push(outcome);
+      }
+    }
+  } else {
+    variants = publicOutcomes(g, action);
+  }
+  const unknownBlast = action.kind === "dive" && g.board.some(function(piece, cell){
+    return piece && !piece.rv && xy(cell).y >= 3 && xy(cell).y <= 5;
+  });
+  for (const outcome of variants){
+    if (nodes.n >= nodes.max){ nodes.aborted = true; return null; }
+    nodes.n++;
+    if (!outcome.applied) applyAction(outcome.game, action);
+    const terminal = terminalScore(outcome.game, g.turn);
+    outcome.terminal = terminal !== null;
+    outcome.leafOnly = unknownBlast;
+    outcome.score = terminal === null ? evalPos(outcome.game, col, nodes.weights)
+      : (terminal === 0 ? drawScore(outcome.game, col, nodes.weights)
+        : (g.pcolor[g.turn] === col ? terminal : -terminal));
+  }
+  return variants;
+}
+
+function beliefActionScore(outcomes, depth, col, nodes){
+  let sum = 0;
+  for (const outcome of outcomes){
+    const value = depth <= 1 || outcome.terminal || outcome.leafOnly ? outcome.score
+      : beliefNode(outcome.game, depth - 1, col, nodes);
+    if (nodes.aborted) return 0;
+    sum += outcome.probability * value;
+  }
+  return sum;
+}
+
+function beliefNode(g, depth, col, nodes){
+  const maxing = g.pcolor[g.turn] === col;
+  const candidates = [];
+  for (const action of allActions(g, g.turn)){
+    const outcomes = beliefOutcomes(g, action, col, nodes);
+    if (!outcomes || nodes.aborted) return 0;
+    candidates.push({ a: action, outcomes: outcomes, sc: beliefActionScore(outcomes, 1, col, nodes) });
+  }
+  if (!candidates.length) return maxing ? -WIN : WIN;
+  candidates.sort(function(first, second){ return maxing ? second.sc - first.sc : first.sc - second.sc; });
+  if (depth <= 1) return candidates[0].sc;
+  let best = maxing ? -SEARCH_INF : SEARCH_INF;
+  for (const candidate of candidates.slice(0, nodes.width)){
+    const value = beliefActionScore(candidate.outcomes, depth, col, nodes);
+    if (nodes.aborted) return 0;
+    best = maxing ? Math.max(best, value) : Math.min(best, value);
+  }
+  return best;
+}
+
+function beliefRoot(g, pi, scored, maxDepth, budget, weights, opts, stats){
+  const hidden = g.board.filter(piece => piece && !piece.rv).length;
+  const nodes = {
+    n: 0, max: Math.min(budget, hidden > 6 ? 512 : budget), aborted: false, weights: weights,
+    width: opts.beliefWidth || (hidden > 6 ? 2 : 4), samples: opts.chanceSamples || 2
+  };
+  let candidates = scored.slice().sort(function(first, second){ return second.sc - first.sc; })
+    .slice(0, opts.rootWidth || (hidden > 6 ? 2 : 4));
+  let best = null;
+  for (let depth = 2; depth <= Math.min(maxDepth, 3); depth++){
+    const current = [];
+    for (const candidate of candidates){
+      const outcomes = beliefOutcomes(g, candidate.a, g.pcolor[pi], nodes);
+      if (!outcomes || nodes.aborted) break;
+      const score = beliefActionScore(outcomes, depth, g.pcolor[pi], nodes);
+      if (nodes.aborted) break;
+      current.push({ a: candidate.a, sc: score });
+    }
+    if (nodes.aborted || current.length !== candidates.length) break;
+    best = current;
+    stats.depth = depth;
+    candidates = current.slice().sort(function(first, second){ return second.sc - first.sc; });
+  }
+  stats.nodes = nodes.n;
+  stats.aborted = nodes.aborted;
   return best;
 }
 
@@ -1170,10 +1413,10 @@ function rootSearch(g, pi, maxDepth, budget, weights){
    暗子池做期望估值——假设翻出身份 q，AI 就执 q 的颜色，从该颜色的
    视角估分，再按等概率平均。岸旁的落点因此会得到「下一手踏岸」的
    先机权重。全程不读取暗格的真实身份。 */
-function pickOpeningFlip(g, acts, weights){
+function pickOpeningFlip(g, acts, weights, random){
   const pool = hiddenPool(g), scored = [];
   let i, k, cell, sum, g2, p, q;
-  if (!pool || !pool.length) return pickOpeningFallback(acts);
+  if (!pool || !pool.length) return pickOpeningFallback(acts, random);
   for (i = 0; i < acts.length; i++){
     cell = acts[i].i;
     sum = 0;
@@ -1181,7 +1424,8 @@ function pickOpeningFlip(g, acts, weights){
       q = pool[k];
       g2 = cloneG(g);
       p = g2.board[cell];
-      p.c = q.c; p.t = q.t; p.rv = true;
+      p.c = q.c; p.t = q.t;
+      applyAction(g2, acts[i]);
       sum += evalPos(g2, q.c, weights);
     }
     scored.push({ a: acts[i], sc: sum / pool.length });
@@ -1190,37 +1434,47 @@ function pickOpeningFlip(g, acts, weights){
   for (i = 0; i < scored.length; i++) if (scored[i].sc > max) max = scored[i].sc;
   const top = [];                       /* 同分落点里随机挑，保留开局变化 */
   for (i = 0; i < scored.length; i++) if (scored[i].sc >= max - 1e-9) top.push(scored[i].a);
-  return top[Math.random() * top.length | 0];
+  return top[random() * top.length | 0];
 }
 /* 池子对不上（非标准摆局）时的经验规则：翻中路，后续机动性更好。 */
-function pickOpeningFallback(acts){
+function pickOpeningFallback(acts, random){
   let best = acts[0], bs = -1e9;
   for (let i = 0; i < acts.length; i++){
     const c = xy(acts[i].i);
-    const sc = -Math.abs(c.x - 2.5) * 0.6 - Math.abs(c.y - 4) * 0.25 + Math.random() * 0.6;
+    const sc = -Math.abs(c.x - 2.5) * 0.6 - Math.abs(c.y - 4) * 0.25 + random() * 0.6;
     if (sc > bs){ bs = sc; best = acts[i]; }
   }
   return best;
 }
 
 /* opts:
-     depth         搜索深度上限（默认按棋子数取 3 或 2；1 表示只做一步评估）
-     budget        搜索节点预算（默认 NODE_BUDGET）
+     depth         搜索深度上限（默认按阶段取 2..6；1 表示只做一步评估）
+     budget        加深搜索的总节点预算（默认 NODE_BUDGET；不含初始一步估值）
      history       最近对局的公开局面键数组（重复局面惩罚，可含当前局面）
      weights       覆盖 DEFAULT_WEIGHTS 中的估值参数
-     deterministic true 时不做随机取样，稳定返回最优着 */
+     deterministic true 时不调用随机源，稳定返回最优着
+     seed / random 固定种子或注入随机函数
+     hiddenSearch  false 时禁用暗棋加深搜索
+     chanceSamples 大于六种未知身份时的分层样本数，默认 2
+     rootWidth / beliefWidth 暗棋根节点 / 内部节点候选数
+     stats         写入节点数、完成深度、截断状态与候选评分 */
 export function aiPick(g, pi, opts){
   if (!g || !g.pcolor) return null;
   g = cloneG(g, true);
   opts = opts || {};
+  g.turn = pi;
+  const random = opts.deterministic ? function(){ return 0; }
+    : (opts.random || (opts.seed !== undefined ? createRandom(opts.seed) : Math.random));
   const weights = Object.assign({}, DEFAULT_WEIGHTS, opts.weights || {});
   const col = g.pcolor[pi];
+  const stats = opts.stats || {};
+  Object.assign(stats, { nodes: 0, depth: 0, aborted: false, ttHits: 0, cutoffs: 0, phase: "opening" });
   const acts = allActions(g, pi);
   if (!acts.length) return null;
-  if (!col) return pickOpeningFlip(g, acts, weights);
+  if (!col) return pickOpeningFlip(g, acts, weights, random);
 
-  const budget = opts.budget || NODE_BUDGET;
-  const maxDepth = opts.depth || (pieceCount(g) <= 8 ? (g.noCap >= 25 ? 4 : 3) : 2);
+  const budget = Math.max(1, Math.floor(opts.budget || NODE_BUDGET));
+  const maxDepth = opts.depth || (pieceCount(g) <= 4 ? 6 : (pieceCount(g) <= 8 ? (g.noCap >= 25 ? 4 : 3) : 2));
   const pool = hiddenPool(g);
   let scored = [], i, act, sc;
 
@@ -1250,13 +1504,16 @@ export function aiPick(g, pi, opts){
     }
     if (certainWin) instant.push(act);
   }
-  if (instant.length) return instant[Math.random() * instant.length | 0];
+  if (instant.length){
+    stats.phase = "win";
+    return instant[random() * instant.length | 0];
+  }
 
-/* 全盘翻开后的中残局做浅层搜索，把「准备着法」的后续收益算进来。
-     只要还有暗子，就退回一步期望估值——搜索树里不能偷看暗子身份。 */
+  /* 全明中残局先做 alpha-beta；暗棋则在一步期望估值之后按公开机会分支加深。 */
   let searched = null;
+  stats.phase = hasHidden(g) ? "hidden" : "visible";
   if (!hasHidden(g) && pieceCount(g) <= SEARCH_MAX_PIECES && maxDepth >= 2){
-    searched = rootSearch(g, pi, maxDepth, budget, weights);
+    searched = rootSearch(g, pi, maxDepth, budget, weights, stats);
   }
 
   if (searched){
@@ -1269,22 +1526,33 @@ export function aiPick(g, pi, opts){
            固定的小正数：局面估值常常是几百的负数，那会让 AI 永远翻棋。 */
         sc = pool && pool.length ? expectedFlip(g, pi, act.i, pool, weights)
                                  : evalPos(g, col, weights);
-        sc += flipUrgency + Math.random() * 0.3;
+        sc += flipUrgency + random() * 0.3;
       } else {
         sc = onePlyScore(g, pi, act, col, weights);
-        sc += Math.random() * 0.05;
+        sc += random() * 0.05;
       }
       scored.push({ a: act, sc: sc });
     }
   }
+  if (hasHidden(g) && pool && opts.hiddenSearch !== false && maxDepth >= 2){
+    const hiddenDepth = opts.depth || (pool.length <= 6 ? 3 : 2);
+    const refined = beliefRoot(g, pi, scored, hiddenDepth, budget, weights, opts, stats);
+    if (refined){
+      scored = refined;
+      for (const entry of scored){
+        if (entry.a.kind === "flip") entry.sc += flipUrgency;
+      }
+    }
+  }
+  if (stats.depth === 0) stats.depth = 1;
+  stats.candidates = scored.length;
 
   /* 重复局面惩罚：优势方最忌讳在残局里来回兜圈。落后方则相反——
      原地兜圈把棋局拖到 60 手判和，正是它最便宜的防守。所以这一项
      只对领先方生效，并随无吃子手数逼近上限而加重：领先方必须主动
      打破循环，哪怕弃掉被长捉的子——弃子会重置吃子计数，也让压在
      手里的子力重新获得兑现的机会。
-     注意：历史局面记录的是换手后的状态，因此比较前要先翻转 turn；
-     否则键里带着行棋方，重复局面永远匹配不上（这一项曾是死代码）。 */
+     历史局面记录的是换手后的状态，模拟动作也必须完成换手后再比较。 */
   const history = opts.history;
   const repLead = materialLead(g, col);
   /* 判和会改判对方负时，拖到判和正是领先方的胜利，不该再惩罚重复局面 */
@@ -1297,7 +1565,6 @@ export function aiPick(g, pi, opts){
       if (act.kind === "flip") continue;
       const hg = publicOutcomes(g, act)[0].game;
       applyAction(hg, act);
-      hg.turn = 1 - hg.turn;
       const key = positionKey(hg);
       let hits = 0;
       for (let h = history.length - 1; h >= 0 && h >= history.length - 16; h--){
@@ -1308,6 +1575,7 @@ export function aiPick(g, pi, opts){
   }
 
   if (!scored.length) return null;
+  if (opts.stats) stats.scores = scored.map(entry => ({ action: entry.a, score: entry.sc }));
   let max = -Infinity;
   for (i = 0; i < scored.length; i++) if (scored[i].sc > max) max = scored[i].sc;
 
@@ -1323,5 +1591,5 @@ export function aiPick(g, pi, opts){
   const margin = (max >= WIN || max < 1) ? 0 : 0.8;
   const top = [];
   for (i = 0; i < scored.length; i++) if (scored[i].sc >= max - margin) top.push(scored[i].a);
-  return top[Math.random() * top.length | 0];
+  return top[random() * top.length | 0];
 }

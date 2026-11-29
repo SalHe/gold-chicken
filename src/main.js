@@ -1,5 +1,6 @@
 /* 装配/启动：change hook、scheduleAI、模式切换、Demo 回放、事件绑定、bootstrap（esbuild 入口）。 */
-import { aiPick } from "./ai.js";
+import { createAIClient } from "./ai-client.js";
+import { allActions } from "./rules.js";
 import * as ui from "./ui.js";
 import { getDemo, saveDemo, removeDemo, newDemoId, parseDemos, importDemos } from "./demo.js";
 import {
@@ -13,6 +14,7 @@ import {
 
 let aiTimer = null;
 let replayTimer = null;
+const aiClient = createAIClient();
 
 /* ---------- 偏好设置：速度 / 主题 / 棋子样式 / 音效 / 震动 ---------- */
 const PREF = {
@@ -206,7 +208,24 @@ function legacyCopy(text){
   return ok;
 }
 
-function stopAI(){ if (aiTimer){ clearTimeout(aiTimer); aiTimer = null; } }
+function stopAI(){
+  if (aiTimer){ clearTimeout(aiTimer); aiTimer = null; }
+  aiClient.cancel();
+}
+
+function requestAIMove(singleStep){
+  const game = getGame(), before = snapshot(), turnBefore = game.turn;
+  aiClient.pick(game, game.turn, { history: getPositionHistory() }, function(action){
+    if (snapshot() !== before || isReplaying() || ui.isEditorOpen()) return;
+    if (singleStep ? getMode() !== "aiai" || !getAiPaused() : !isAITurn() || getAiPaused()) return;
+    const legal = allActions(getGame(), turnBefore).find(function(candidate){
+      return action && candidate.kind === action.kind && (candidate.kind === "flip"
+        ? candidate.i === action.i : candidate.from === action.from && candidate.to === action.to);
+    });
+    if (legal){ commit(legal); announce(turnBefore); } else syncPace();
+  });
+  syncPace();
+}
 
 function scheduleAI(){
   if (getAiPaused() || ui.isEditorOpen()) return;
@@ -214,10 +233,7 @@ function scheduleAI(){
   aiTimer = setTimeout(function(){
     aiTimer = null;
     if (isReplaying() || ui.isEditorOpen() || !isAITurn() || getAiPaused()) return;
-    const g = getGame();
-    const turnBefore = g.turn;
-    const a = aiPick(g, g.turn, { history: getPositionHistory() });
-    if (a){ commit(a); announce(turnBefore); }
+    requestAIMove(false);
   }, SPEED_DELAY[speed][0] + Math.random() * SPEED_DELAY[speed][1]);
 }
 
@@ -229,9 +245,7 @@ function stepAI(){
   if (isReplaying() || getMode() !== "aiai") return;
   const g = getGame();
   if (!g || g.result) return;
-  const turnBefore = g.turn;
-  const a = aiPick(g, g.turn, { history: getPositionHistory() });
-  if (a){ commit(a); announce(turnBefore); } else syncPace();
+  requestAIMove(true);
 }
 function applyPace(paused){
   setAiPaused(paused);
@@ -247,7 +261,7 @@ function syncPace(){
   document.getElementById("bAuto").setAttribute("aria-pressed", paused ? "false" : "true");
   document.getElementById("bStep").setAttribute("aria-pressed", paused ? "true" : "false");
   document.getElementById("bAuto").disabled = over;
-  document.getElementById("bStep").disabled = over;
+  document.getElementById("bStep").disabled = over || (paused && aiClient.isPending());
 }
 
 /* ---------- Demo 回放 ---------- */
@@ -341,6 +355,7 @@ function start(){
   setFeedback(feedback);
 
   setChanged(function(reset){
+    aiClient.cancel();
     if (reset){
       ui.clearPieceCache();
       hideMovePop();

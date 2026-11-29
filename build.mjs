@@ -3,12 +3,16 @@ import { readFileSync, writeFileSync } from "node:fs";
 
 const css = readFileSync("src/styles.css", "utf8");
 const tmpl = readFileSync("src/template.html", "utf8");
+const worker = await build({
+  entryPoints: ["src/ai-worker.js"], bundle: true, format: "iife", write: false
+});
 const r = await build({
   entryPoints: ["src/main.js"],
   bundle: true,
   format: "iife",
   minify: false,
   write: false,
+  define: { __AI_WORKER_SOURCE__: JSON.stringify(worker.outputFiles[0].text) },
   loader: { ".webp": "dataurl" }   // 棋子画内联成 data URI，产物仍是单文件
 });
 let js = r.outputFiles[0].text;
